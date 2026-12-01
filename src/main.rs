@@ -63,6 +63,40 @@ struct Args {
     /// If for some reason that behavior is undesirable, this flag will disable it.
     #[arg(long)]
     no_autosquash: bool,
+
+    /// Keep the CI runs triggered by pushing the rebased branch.
+    ///
+    /// If the branch had to be rebased, pushing it triggers a `pull_request` CI run
+    /// on the exact commit which is then pushed to the base branch, which triggers CI again.
+    /// After a successful merge, this tool cancels the `pull_request` runs of workflows which also
+    /// run for the push to the base branch, and deletes the ones it cancelled.
+    ///
+    /// Setting this flag changes that behavior and retains all CI runs.
+    #[arg(long)]
+    keep_pr_ci: bool,
+
+    /// Interval in seconds between polls while removing redundant `pull_request` CI runs.
+    ///
+    /// Not relevant with `--keep-pr-ci`.
+    #[arg(long, default_value_t = 2.0)]
+    pr_ci_poll_interval: f64,
+
+    /// Number of consecutive polls without changes after which to stop removing redundant
+    /// `pull_request` CI runs.
+    ///
+    /// Github's run listing is eventually consistent: runs for a commit can show up in the list
+    /// several seconds after one another. Cleanup therefore only stops once no new run has
+    /// appeared, and no cancelled run is still waiting to be deleted, for this many consecutive
+    /// polls. Not relevant with `--keep-pr-ci`.
+    #[arg(long, default_value_t = 5)]
+    pr_ci_quiet_polls: u32,
+
+    /// Maximum time in seconds to spend removing redundant `pull_request` CI runs.
+    ///
+    /// When exceeded, a warning is printed; the merge itself has already succeeded at this point.
+    /// Not relevant with `--keep-pr-ci`.
+    #[arg(long, default_value_t = 180.0)]
+    pr_ci_timeout: f64,
 }
 
 fn ensure_tool(sh: &Shell, tool_name: &str) -> Result<()> {
@@ -358,6 +392,122 @@ fn poll_status(sh: &Shell, qualified_branch: &str) -> Result<Status> {
     Ok(status)
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRun {
+    database_id: u64,
+    event: String,
+    status: String,
+    conclusion: String,
+    workflow_database_id: u64,
+    workflow_name: String,
+}
+
+fn list_runs(sh: &Shell, sha: &str) -> Result<Vec<WorkflowRun>> {
+    let json = cmd!(
+        sh,
+        "gh run list --commit {sha} --limit 1000 --json databaseId,event,status,conclusion,workflowDatabaseId,workflowName"
+    )
+    .quiet()
+    .read()
+    .context("listing workflow runs")?;
+    serde_json::from_str(&json).context("parsing workflow runs")
+}
+
+/// Cancel and delete the redundant `pull_request` workflow runs for `sha`.
+///
+/// When the rebased branch is pushed, github starts `pull_request` CI on its tip, which is exactly
+/// the commit we then push to the base branch, where CI runs again. A `pull_request` run is
+/// redundant if the same workflow also runs for the push to the base branch; workflows which only
+/// run on `pull_request` are left alone, as they are the only CI coverage for the commit.
+///
+/// Merely cancelling a run would leave a "cancelled" check on the commit, which github renders as a
+/// failure; deleting the run removes its checks from the commit entirely. Only runs which this
+/// function cancelled, and which actually ended up cancelled, are deleted: a run which completed
+/// on its own keeps its real result, whether success or failure.
+fn remove_redundant_pr_runs(sh: &Shell, sha: &str, args: &Args) -> Result<()> {
+    use std::collections::HashSet;
+
+    let poll_interval = Duration::from_secs_f64(args.pr_ci_poll_interval);
+    let timeout = Duration::from_secs_f64(args.pr_ci_timeout);
+
+    let mut sp = Spinner::new(
+        Spinners::Dots,
+        "removing redundant pull_request CI runs...".into(),
+    );
+    let start = std::time::Instant::now();
+    let mut seen = HashSet::new();
+    // cancelled by us, not yet deleted or settled
+    let mut pending = HashSet::new();
+    let mut deleted = 0;
+    let mut quiet_polls = 0;
+
+    while quiet_polls < args.pr_ci_quiet_polls || !pending.is_empty() {
+        if start.elapsed() > timeout {
+            sp.stop_with_newline();
+            bail!("timed out; some redundant pull_request runs for {sha} may remain");
+        }
+
+        let runs = list_runs(sh, sha)?;
+        let mut new_runs = false;
+        for run in &runs {
+            new_runs |= seen.insert(run.database_id);
+        }
+        if new_runs {
+            quiet_polls = 0;
+        } else {
+            quiet_polls += 1;
+        }
+
+        let push_workflows = runs
+            .iter()
+            .filter(|run| run.event == "push")
+            .map(|run| run.workflow_database_id)
+            .collect::<HashSet<_>>();
+
+        for run in runs.iter().filter(|run| run.event == "pull_request") {
+            let id = run.database_id.to_string();
+            if pending.contains(&run.database_id) {
+                if run.status != "completed" {
+                    // still cancelling
+                    continue;
+                }
+                pending.remove(&run.database_id);
+                if run.conclusion == "cancelled" {
+                    cmd!(sh, "gh run delete {id}")
+                        .quiet()
+                        .ignore_stdout()
+                        .ignore_stderr()
+                        .run()
+                        .with_context(|| format!("deleting run {id}"))?;
+                    deleted += 1;
+                }
+                // otherwise the run completed on its own before the cancellation took effect;
+                // keep its real result
+            } else if run.status != "completed"
+                && push_workflows.contains(&run.workflow_database_id)
+                // if cancelling fails (e.g. the run is just completing), we'll see it again next poll
+                && cmd!(sh, "gh run cancel {id}")
+                    .quiet()
+                    .ignore_stdout()
+                    .ignore_stderr()
+                    .run()
+                    .is_ok()
+            {
+                pending.insert(run.database_id);
+                // clear the spinner's line first; it redraws itself on the next tick
+                println!("\r\x1b[2Kcancelled {} (run {id})", run.workflow_name);
+            }
+        }
+
+        std::thread::sleep(poll_interval);
+    }
+
+    sp.stop_with_newline();
+    println!("removed {deleted} redundant pull_request CI run(s)");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let sh = Shell::new()?;
@@ -371,12 +521,12 @@ fn main() -> Result<()> {
 
     let repo_data = get_repo_data(&sh).context("getting repo data")?;
 
-    let pr_data = match (args.branch_or_pr_number, current_branch.as_str()) {
+    let pr_data = match (args.branch_or_pr_number.as_deref(), current_branch.as_str()) {
         (None, branch) if branch == repo_data.default_branch => {
             bail!("on default branch; must specify the PR number or branch name to merge")
         }
         (None, _) => PrData::from_branch(&sh, &current_branch)?,
-        (Some(branch), _) => PrData::parse(&sh, &branch, &repo_data)?,
+        (Some(branch), _) => PrData::parse(&sh, branch, &repo_data)?,
     };
 
     let branch = &pr_data.branch;
@@ -476,7 +626,8 @@ fn main() -> Result<()> {
 
     // if rebase moved the tip then force-push to ensure github is tracking the new history
     // this resets CI, but doesn't mess with the approvals. We can assume CI is OK, at this point
-    if !local_branch_matches_remote(&sh, head_remote, branch)? {
+    let pushed_rebased_branch = !local_branch_matches_remote(&sh, head_remote, branch)?;
+    if pushed_rebased_branch {
         cmd!(sh, "git push --force-with-lease {head_remote} {branch}")
             .run()
             .context("force-pushing branch")?;
@@ -508,6 +659,17 @@ fn main() -> Result<()> {
         cmd!(sh, "git push {remote} {base}")
             .run()
             .context("2nd attempt to push to base")?;
+    }
+
+    if pushed_rebased_branch && !args.keep_pr_ci {
+        let sha = cmd!(sh, "git rev-parse {base}")
+            .quiet()
+            .read()
+            .context("reading merged sha")?;
+        // the merge has already happened; failing to clean up is not worth failing the program over
+        if let Err(err) = remove_redundant_pr_runs(&sh, &sha, &args) {
+            eprintln!("warning: failed to remove redundant pull_request CI runs: {err:#}");
+        }
     }
 
     if !args.retain_branch {
