@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.0 - 2026-12-02
+
+### Features
+
+- prevent redundant GHA runs when pushing PR branch after rebase (290b9c0)
+- implement autosquash when not disabled (38dcc07)
+- add `--no-autosquash` cli flag (6ed863b)
+
 ## v0.5.0 - 2025-08-22
 
 ### Features
